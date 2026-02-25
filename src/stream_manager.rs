@@ -1,6 +1,7 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use tokio::sync::RwLock;
+use uuid::Uuid;
 
 use crate::link_parser::ParsedLink;
 
@@ -45,7 +46,7 @@ impl Default for StreamConfig {
     }
 }
 
-/// Trạng thái toàn cục được chia sẻ giữa các task
+/// Quản lý một stream đơn lẻ
 #[derive(Debug)]
 pub struct StreamManager {
     /// Trạng thái hiện tại
@@ -155,7 +156,7 @@ impl StreamManager {
     }
 
     /// Tạo HLS m3u8 playlist
-    pub fn generate_playlist(&self) -> String {
+    pub fn generate_playlist(&self, stream_id: &str) -> String {
         let mut playlist = String::new();
         playlist.push_str("#EXTM3U\n");
         playlist.push_str("#EXT-X-VERSION:3\n");
@@ -182,7 +183,7 @@ impl StreamManager {
         for &seg_num in visible_segments {
             if let Some(seg) = self.segments.get(&seg_num) {
                 playlist.push_str(&format!("#EXTINF:{:.1},\n", seg.duration));
-                playlist.push_str(&format!("/api/segment/{}\n", seg_num));
+                playlist.push_str(&format!("/api/{}/segment/{}\n", stream_id, seg_num));
             }
         }
 
@@ -201,14 +202,94 @@ impl StreamManager {
     }
 }
 
-/// Shared state type
-pub type SharedStreamManager = Arc<RwLock<StreamManager>>;
-
-pub fn create_shared_manager() -> SharedStreamManager {
-    Arc::new(RwLock::new(StreamManager::new()))
+/// Quản lý nhiều stream đồng thời
+#[derive(Debug)]
+pub struct MultiStreamManager {
+    /// HashMap chứa tất cả stream, key là stream_id
+    pub streams: HashMap<String, StreamManager>,
 }
 
-/// Trạng thái để serialize cho API
+impl MultiStreamManager {
+    pub fn new() -> Self {
+        Self {
+            streams: HashMap::new(),
+        }
+    }
+
+    /// Tạo stream mới, trả về (stream_id, session_id)
+    pub fn create_stream(&mut self, parsed_link: ParsedLink) -> (String, u64) {
+        let stream_id = Uuid::new_v4().to_string()[..8].to_string();
+        let mut manager = StreamManager::new();
+        let session_id = manager.start(parsed_link);
+        self.streams.insert(stream_id.clone(), manager);
+        (stream_id, session_id)
+    }
+
+    /// Lấy stream theo id (immutable)
+    pub fn get_stream(&self, id: &str) -> Option<&StreamManager> {
+        self.streams.get(id)
+    }
+
+    /// Lấy stream theo id (mutable)
+    pub fn get_stream_mut(&mut self, id: &str) -> Option<&mut StreamManager> {
+        self.streams.get_mut(id)
+    }
+
+    /// Dừng stream cụ thể
+    pub fn stop_stream(&mut self, id: &str) -> bool {
+        if let Some(mgr) = self.streams.get_mut(id) {
+            mgr.stop();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Xóa stream (chỉ xóa nếu đã dừng)
+    pub fn remove_stream(&mut self, id: &str) -> bool {
+        if let Some(mgr) = self.streams.get(id) {
+            if mgr.state == StreamState::Stopped {
+                self.streams.remove(id);
+                return true;
+            }
+        }
+        // Nếu chưa dừng, dừng rồi xóa
+        if let Some(mgr) = self.streams.get_mut(id) {
+            mgr.stop();
+        }
+        self.streams.remove(id).is_some()
+    }
+
+    /// Dừng tất cả stream
+    pub fn stop_all(&mut self) {
+        for mgr in self.streams.values_mut() {
+            mgr.stop();
+        }
+    }
+
+    /// Lấy danh sách tất cả stream
+    pub fn list_streams(&self) -> Vec<StreamListItem> {
+        self.streams
+            .iter()
+            .map(|(id, mgr)| StreamListItem {
+                stream_id: id.clone(),
+                state: mgr.state.clone(),
+                buffered_segments: mgr.segments.len(),
+                current_fetching: mgr.current_fetching,
+                latest_segment: mgr.latest_segment,
+            })
+            .collect()
+    }
+}
+
+/// Shared state type cho multi-stream
+pub type SharedMultiStreamManager = Arc<RwLock<MultiStreamManager>>;
+
+pub fn create_shared_manager() -> SharedMultiStreamManager {
+    Arc::new(RwLock::new(MultiStreamManager::new()))
+}
+
+/// Trạng thái để serialize cho API - một stream
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct StreamStatus {
     pub state: StreamState,
@@ -216,4 +297,14 @@ pub struct StreamStatus {
     pub current_fetching: u64,
     pub latest_segment: u64,
     pub earliest_segment: u64,
+}
+
+/// Thông tin tóm tắt stream trong danh sách
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct StreamListItem {
+    pub stream_id: String,
+    pub state: StreamState,
+    pub buffered_segments: usize,
+    pub current_fetching: u64,
+    pub latest_segment: u64,
 }

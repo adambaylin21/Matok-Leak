@@ -3,61 +3,32 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Matok - Live Stream Player</title>
+    <title>Matok - Multi Live Stream</title>
     <link rel="stylesheet" href="/style.css">
-    <!-- hls.js CDN -->
     <script src="https://cdn.jsdelivr.net/npm/hls.js@1.5.7/dist/hls.min.js"></script>
 </head>
 <body>
-    <div class="container">
+    <div class="app">
         <header>
             <h1>🎬 Matok</h1>
-            <p class="subtitle">Live Stream Segment Player</p>
-        </header>
-
-        <div class="controls">
-            <div class="input-group">
+            <div class="add-stream-bar">
                 <input 
                     type="text" 
                     id="urlInput" 
                     placeholder="Dán link .ts vào đây..." 
                     spellcheck="false"
                 >
-                <div class="btn-group">
-                    <button id="startBtn" onclick="startStream()">▶ Phát</button>
-                    <button id="stopBtn" onclick="stopStream()" disabled>⏹ Dừng</button>
-                </div>
+                <button id="addBtn" onclick="addStream()">＋ Thêm</button>
             </div>
+        </header>
+
+        <div id="videoGrid" class="video-grid">
+            <!-- Video cards sẽ được thêm động -->
         </div>
 
-        <div class="player-container">
-            <video id="videoPlayer" controls autoplay muted></video>
-            <div id="loadingOverlay" class="loading-overlay hidden">
-                <div class="spinner"></div>
-                <p>Đang tải segment...</p>
-            </div>
+        <div id="emptyState" class="empty-state">
+            <p>📺 Nhập link .ts và nhấn "Thêm" để bắt đầu xem stream</p>
         </div>
-
-        <div class="status-bar">
-            <div class="status-item">
-                <span class="label">Trạng thái:</span>
-                <span id="statusState" class="value state-idle">Chờ</span>
-            </div>
-            <div class="status-item">
-                <span class="label">Buffer:</span>
-                <span id="statusBuffer" class="value">0 segments</span>
-            </div>
-            <div class="status-item">
-                <span class="label">Đang tải:</span>
-                <span id="statusFetching" class="value">-</span>
-            </div>
-            <div class="status-item">
-                <span class="label">Mới nhất:</span>
-                <span id="statusLatest" class="value">-</span>
-            </div>
-        </div>
-
-        <div id="errorMsg" class="error-msg hidden"></div>
     </div>
 
     <script src="/app.js"></script>

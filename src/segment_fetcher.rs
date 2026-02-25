@@ -1,12 +1,13 @@
 use log::{error, info, warn};
 use std::time::Duration;
 
-use crate::stream_manager::{SharedStreamManager, StreamState};
+use crate::stream_manager::{SharedMultiStreamManager, StreamState};
 
-/// Chạy vòng lặp tải segment liên tục
+/// Chạy vòng lặp tải segment liên tục cho một stream cụ thể
 /// Được spawn như một tokio task riêng biệt
+/// stream_id dùng để xác định stream nào trong MultiStreamManager
 /// session_id dùng để cancel fetcher khi start stream mới
-pub async fn run_fetcher(manager: SharedStreamManager, session_id: u64) {
+pub async fn run_fetcher(manager: SharedMultiStreamManager, stream_id: String, session_id: u64) {
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .danger_accept_invalid_certs(true)
@@ -17,10 +18,16 @@ pub async fn run_fetcher(manager: SharedStreamManager, session_id: u64) {
     // Lấy parsed link
     let parsed_link = {
         let mgr = manager.read().await;
-        match &mgr.parsed_link {
-            Some(link) => link.clone(),
+        match mgr.get_stream(&stream_id) {
+            Some(stream) => match &stream.parsed_link {
+                Some(link) => link.clone(),
+                None => {
+                    error!("Stream [{}] không có parsed link", stream_id);
+                    return;
+                }
+            },
             None => {
-                error!("Không có parsed link");
+                error!("Stream [{}] không tồn tại", stream_id);
                 return;
             }
         }
@@ -32,17 +39,31 @@ pub async fn run_fetcher(manager: SharedStreamManager, session_id: u64) {
     let mut use_query = true;
 
     info!(
-        "Fetcher [session {}] bắt đầu từ segment {} - URL prefix: {}",
-        session_id, current_segment, parsed_link.prefix
+        "Fetcher [stream={}, session={}] bắt đầu từ segment {} - URL prefix: {}",
+        stream_id, session_id, current_segment, parsed_link.prefix
     );
 
     loop {
         // Kiểm tra session có còn active không
         {
             let mgr = manager.read().await;
-            if !mgr.is_session_active(session_id) {
-                info!("Fetcher [session {}] dừng - session không còn active", session_id);
-                return;
+            match mgr.get_stream(&stream_id) {
+                Some(stream) => {
+                    if !stream.is_session_active(session_id) {
+                        info!(
+                            "Fetcher [stream={}, session={}] dừng - session không còn active",
+                            stream_id, session_id
+                        );
+                        return;
+                    }
+                }
+                None => {
+                    info!(
+                        "Fetcher [stream={}, session={}] dừng - stream đã bị xóa",
+                        stream_id, session_id
+                    );
+                    return;
+                }
             }
         }
 
@@ -58,20 +79,34 @@ pub async fn run_fetcher(manager: SharedStreamManager, session_id: u64) {
             Ok(data) => {
                 let data_len = data.len();
                 info!(
-                    "Fetcher [session {}] segment {} OK - {} bytes",
-                    session_id, current_segment, data_len
+                    "Fetcher [stream={}, session={}] segment {} OK - {} bytes",
+                    stream_id, session_id, current_segment, data_len
                 );
 
                 // Kiểm tra lại session trước khi lưu
                 {
                     let mut mgr = manager.write().await;
-                    if !mgr.is_session_active(session_id) {
-                        info!("Fetcher [session {}] dừng sau khi tải", session_id);
-                        return;
+                    match mgr.get_stream_mut(&stream_id) {
+                        Some(stream) => {
+                            if !stream.is_session_active(session_id) {
+                                info!(
+                                    "Fetcher [stream={}, session={}] dừng sau khi tải",
+                                    stream_id, session_id
+                                );
+                                return;
+                            }
+                            stream.add_segment(current_segment, data);
+                            stream.current_fetching = current_segment + 1;
+                            stream.use_query = use_query;
+                        }
+                        None => {
+                            info!(
+                                "Fetcher [stream={}, session={}] dừng - stream đã bị xóa",
+                                stream_id, session_id
+                            );
+                            return;
+                        }
                     }
-                    mgr.add_segment(current_segment, data);
-                    mgr.current_fetching = current_segment + 1;
-                    mgr.use_query = use_query;
                 }
 
                 current_segment += 1;
@@ -84,17 +119,31 @@ pub async fn run_fetcher(manager: SharedStreamManager, session_id: u64) {
                 // Kiểm tra session còn active không
                 {
                     let mgr = manager.read().await;
-                    if !mgr.is_session_active(session_id) {
-                        info!("Fetcher [session {}] dừng khi gặp lỗi", session_id);
-                        return;
+                    match mgr.get_stream(&stream_id) {
+                        Some(stream) => {
+                            if !stream.is_session_active(session_id) {
+                                info!(
+                                    "Fetcher [stream={}, session={}] dừng khi gặp lỗi",
+                                    stream_id, session_id
+                                );
+                                return;
+                            }
+                        }
+                        None => {
+                            info!(
+                                "Fetcher [stream={}, session={}] dừng - stream đã bị xóa",
+                                stream_id, session_id
+                            );
+                            return;
+                        }
                     }
                 }
 
                 // Nếu lỗi 403/401 và đang dùng query, thử bỏ query
                 if use_query && (e.contains("403") || e.contains("401")) {
                     warn!(
-                        "Fetcher [session {}] segment {} lỗi auth, thử bỏ query: {}",
-                        session_id, current_segment, e
+                        "Fetcher [stream={}, session={}] segment {} lỗi auth, thử bỏ query: {}",
+                        stream_id, session_id, current_segment, e
                     );
                     use_query = false;
                     continue;
@@ -105,14 +154,16 @@ pub async fn run_fetcher(manager: SharedStreamManager, session_id: u64) {
                     consecutive_errors += 1;
                     if consecutive_errors >= max_consecutive_errors {
                         error!(
-                            "Fetcher [session {}] quá {} lỗi liên tiếp, stream có thể đã kết thúc",
-                            session_id, max_consecutive_errors
+                            "Fetcher [stream={}, session={}] quá {} lỗi liên tiếp, stream có thể đã kết thúc",
+                            stream_id, session_id, max_consecutive_errors
                         );
                         let mut mgr = manager.write().await;
-                        if mgr.is_session_active(session_id) {
-                            mgr.state = StreamState::Error(
-                                "Stream có thể đã kết thúc hoặc link hết hạn".to_string(),
-                            );
+                        if let Some(stream) = mgr.get_stream_mut(&stream_id) {
+                            if stream.is_session_active(session_id) {
+                                stream.state = StreamState::Error(
+                                    "Stream có thể đã kết thúc hoặc link hết hạn".to_string(),
+                                );
+                            }
                         }
                         return;
                     }
@@ -120,8 +171,8 @@ pub async fn run_fetcher(manager: SharedStreamManager, session_id: u64) {
                     // Chờ rồi thử lại - backoff tăng dần
                     let wait = Duration::from_millis(500 * (consecutive_errors as u64).min(4));
                     warn!(
-                        "Fetcher [session {}] segment {} chưa sẵn sàng, chờ {:?} (lần {})",
-                        session_id, current_segment, wait, consecutive_errors
+                        "Fetcher [stream={}, session={}] segment {} chưa sẵn sàng, chờ {:?} (lần {})",
+                        stream_id, session_id, current_segment, wait, consecutive_errors
                     );
                     tokio::time::sleep(wait).await;
                     continue;
@@ -130,17 +181,23 @@ pub async fn run_fetcher(manager: SharedStreamManager, session_id: u64) {
                 // Các lỗi khác
                 consecutive_errors += 1;
                 if consecutive_errors >= max_consecutive_errors {
-                    error!("Fetcher [session {}] quá nhiều lỗi, dừng", session_id);
+                    error!(
+                        "Fetcher [stream={}, session={}] quá nhiều lỗi, dừng",
+                        stream_id, session_id
+                    );
                     let mut mgr = manager.write().await;
-                    if mgr.is_session_active(session_id) {
-                        mgr.state = StreamState::Error(format!("Lỗi tải segment: {}", e));
+                    if let Some(stream) = mgr.get_stream_mut(&stream_id) {
+                        if stream.is_session_active(session_id) {
+                            stream.state =
+                                StreamState::Error(format!("Lỗi tải segment: {}", e));
+                        }
                     }
                     return;
                 }
 
                 warn!(
-                    "Fetcher [session {}] lỗi segment {}: {}. Thử lại (lần {})",
-                    session_id, current_segment, e, consecutive_errors
+                    "Fetcher [stream={}, session={}] lỗi segment {}: {}. Thử lại (lần {})",
+                    stream_id, session_id, current_segment, e, consecutive_errors
                 );
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }

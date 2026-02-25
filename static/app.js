@@ -1,139 +1,163 @@
-// === Matok Frontend - HLS Stream Player ===
+// === Matok Frontend - Multi Stream Player ===
 
-let hls = null;
-let statusInterval = null;
-
-const videoPlayer = document.getElementById('videoPlayer');
+const streams = new Map(); // streamId -> { hls, statusInterval }
+const videoGrid = document.getElementById('videoGrid');
 const urlInput = document.getElementById('urlInput');
-const startBtn = document.getElementById('startBtn');
-const stopBtn = document.getElementById('stopBtn');
-const loadingOverlay = document.getElementById('loadingOverlay');
-const errorMsg = document.getElementById('errorMsg');
-const statusState = document.getElementById('statusState');
-const statusBuffer = document.getElementById('statusBuffer');
-const statusFetching = document.getElementById('statusFetching');
-const statusLatest = document.getElementById('statusLatest');
+const emptyState = document.getElementById('emptyState');
 
-// === Stream Control ===
+// Enter để thêm stream
+urlInput.addEventListener('keypress', (e) => {
+    if (e.key === 'Enter') addStream();
+});
 
-async function startStream() {
+// === Thêm stream mới ===
+async function addStream() {
     const url = urlInput.value.trim();
-    if (!url) {
-        showError('Vui lòng nhập link .ts');
-        return;
-    }
-
+    if (!url) return;
     if (!url.includes('.ts')) {
-        showError('Link phải chứa file .ts');
+        showToast('Link phải chứa file .ts');
         return;
     }
 
-    hideError();
-    startBtn.disabled = true;
-    stopBtn.disabled = false;
-    showLoading(true);
+    urlInput.disabled = true;
+    document.getElementById('addBtn').disabled = true;
 
     try {
         const response = await fetch('/api/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ url: url })
+            body: JSON.stringify({ url })
         });
 
         const data = await response.json();
 
         if (!response.ok) {
-            showError(data.message || 'Lỗi không xác định');
-            startBtn.disabled = false;
-            stopBtn.disabled = true;
-            showLoading(false);
+            showToast(data.message || 'Lỗi không xác định');
             return;
         }
 
-        // Bắt đầu polling trạng thái
-        startStatusPolling();
+        const streamId = data.stream_id;
 
-        // Đợi backend buffer đủ segment rồi mới bắt đầu phát
-        waitForPlayableAndStart();
+        // Tạo video card
+        createVideoCard(streamId);
+
+        // Xoá input
+        urlInput.value = '';
+
+        // Đợi đủ buffer rồi phát
+        waitAndPlay(streamId);
 
     } catch (err) {
-        showError('Lỗi kết nối server: ' + err.message);
-        startBtn.disabled = false;
-        stopBtn.disabled = true;
-        showLoading(false);
+        showToast('Lỗi kết nối: ' + err.message);
+    } finally {
+        urlInput.disabled = false;
+        document.getElementById('addBtn').disabled = false;
+        urlInput.focus();
     }
 }
 
-async function stopStream() {
-    try {
-        await fetch('/api/stop', { method: 'POST' });
-    } catch (e) {
-        console.error('Lỗi dừng stream:', e);
-    }
+// === Tạo video card ===
+function createVideoCard(streamId) {
+    emptyState.classList.add('hidden');
 
-    destroyPlayer();
-    stopStatusPolling();
+    const card = document.createElement('div');
+    card.className = 'video-card';
+    card.id = `card-${streamId}`;
+    card.innerHTML = `
+        <div class="video-wrapper">
+            <video id="video-${streamId}" autoplay muted playsinline></video>
+            <div id="overlay-${streamId}" class="video-overlay">
+                <div class="spinner"></div>
+                <span>Đang tải...</span>
+            </div>
+            <div class="video-controls">
+                <button class="btn-mute" id="mute-${streamId}" onclick="toggleMute('${streamId}')" title="Bật tiếng">🔇</button>
+                <button class="btn-fullscreen" onclick="goFullscreen('${streamId}')" title="Toàn màn hình">⛶</button>
+                <button class="btn-close" onclick="removeStream('${streamId}')" title="Xóa stream">✕</button>
+            </div>
+            <div id="badge-${streamId}" class="status-badge starting">⏳</div>
+        </div>
+    `;
 
-    startBtn.disabled = false;
-    stopBtn.disabled = true;
-    showLoading(false);
+    videoGrid.appendChild(card);
 
-    updateStatusUI({
-        state: 'Stopped',
-        buffered_segments: 0,
-        current_fetching: 0,
-        latest_segment: 0,
-        earliest_segment: 0
-    });
+    // Lưu vào map
+    streams.set(streamId, { hls: null, statusInterval: null });
+
+    // Bắt đầu polling
+    startPolling(streamId);
 }
 
-// === HLS Player ===
+// === Bật/tắt tiếng ===
+function toggleMute(streamId) {
+    const videoEl = document.getElementById(`video-${streamId}`);
+    const muteBtn = document.getElementById(`mute-${streamId}`);
+    if (!videoEl || !muteBtn) return;
 
-async function waitForPlayableAndStart() {
-    // Poll cho đến khi backend có trạng thái Playing
-    const maxWait = 60; // max 60 giây
+    videoEl.muted = !videoEl.muted;
+    muteBtn.textContent = videoEl.muted ? '🔇' : '🔊';
+    muteBtn.title = videoEl.muted ? 'Bật tiếng' : 'Tắt tiếng';
+}
+
+// === Fullscreen ===
+function goFullscreen(streamId) {
+    const videoEl = document.getElementById(`video-${streamId}`);
+    if (!videoEl) return;
+
+    if (videoEl.requestFullscreen) {
+        videoEl.requestFullscreen();
+    } else if (videoEl.webkitRequestFullscreen) {
+        videoEl.webkitRequestFullscreen();
+    } else if (videoEl.webkitEnterFullscreen) {
+        videoEl.webkitEnterFullscreen(); // iOS Safari
+    }
+}
+
+// === Đợi buffer đủ rồi khởi tạo HLS ===
+async function waitAndPlay(streamId) {
+    const maxWait = 60;
     let waited = 0;
 
     while (waited < maxWait) {
+        if (!streams.has(streamId)) return; // đã bị xoá
+
         try {
-            const response = await fetch('/api/status');
-            const status = await response.json();
+            const res = await fetch(`/api/status/${streamId}`);
+            const status = await res.json();
 
             if (status.state === 'Playing') {
-                initHlsPlayer();
+                initPlayer(streamId);
                 return;
             }
 
             if (status.state && status.state.Error) {
-                showError('Lỗi: ' + status.state.Error);
-                startBtn.disabled = false;
-                stopBtn.disabled = true;
-                showLoading(false);
+                showCardError(streamId, status.state.Error);
                 return;
             }
         } catch (e) {
-            console.error('Lỗi kiểm tra trạng thái:', e);
+            console.error(`[${streamId}] Poll error:`, e);
         }
 
         await sleep(1000);
         waited++;
     }
 
-    showError('Timeout: Không thể bắt đầu stream sau ' + maxWait + ' giây');
-    startBtn.disabled = false;
-    stopBtn.disabled = true;
-    showLoading(false);
+    showCardError(streamId, 'Timeout: không thể tải stream');
 }
 
-function initHlsPlayer() {
-    // Hủy player cũ nếu có
-    destroyPlayer();
+// === Khởi tạo HLS player ===
+function initPlayer(streamId) {
+    const streamData = streams.get(streamId);
+    if (!streamData) return;
 
-    showLoading(false);
+    const videoEl = document.getElementById(`video-${streamId}`);
+    const overlay = document.getElementById(`overlay-${streamId}`);
+    if (!videoEl) return;
+
+    if (overlay) overlay.classList.add('hidden');
 
     if (Hls.isSupported()) {
-        hls = new Hls({
-            // Cấu hình cho live streaming mượt
+        const hls = new Hls({
             liveSyncDurationCount: 3,
             liveMaxLatencyDurationCount: 6,
             liveDurationInfinity: true,
@@ -141,9 +165,8 @@ function initHlsPlayer() {
             lowLatencyMode: false,
             maxBufferLength: 30,
             maxMaxBufferLength: 60,
-            maxBufferSize: 60 * 1000 * 1000, // 60MB
+            maxBufferSize: 60 * 1000 * 1000,
             maxBufferHole: 0.5,
-            // Retry
             manifestLoadingMaxRetry: 10,
             manifestLoadingRetryDelay: 1000,
             levelLoadingMaxRetry: 10,
@@ -152,164 +175,163 @@ function initHlsPlayer() {
             fragLoadingRetryDelay: 1000,
         });
 
-        hls.loadSource('/api/stream.m3u8');
-        hls.attachMedia(videoPlayer);
+        hls.loadSource(`/api/${streamId}/stream.m3u8`);
+        hls.attachMedia(videoEl);
 
-        hls.on(Hls.Events.MANIFEST_PARSED, function() {
-            console.log('HLS manifest parsed, bắt đầu phát');
-            videoPlayer.play().catch(e => {
-                console.log('Autoplay bị chặn, cần click để phát:', e);
-            });
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+            videoEl.play().catch(() => {});
         });
 
-        hls.on(Hls.Events.ERROR, function(event, data) {
-            console.error('HLS Error:', data);
-
+        hls.on(Hls.Events.ERROR, (_, data) => {
             if (data.fatal) {
                 switch (data.type) {
                     case Hls.ErrorTypes.NETWORK_ERROR:
-                        console.log('Lỗi mạng, thử phục hồi...');
                         hls.startLoad();
                         break;
                     case Hls.ErrorTypes.MEDIA_ERROR:
-                        console.log('Lỗi media, thử phục hồi...');
                         hls.recoverMediaError();
                         break;
                     default:
-                        console.error('Lỗi nghiêm trọng, hủy player');
-                        destroyPlayer();
-                        showError('Lỗi phát video. Thử dừng và phát lại.');
+                        destroyPlayer(streamId);
+                        showCardError(streamId, 'Lỗi phát video');
                         break;
                 }
             }
         });
 
-        // Sự kiện buffer
-        hls.on(Hls.Events.FRAG_LOADED, function(event, data) {
-            console.log('Fragment loaded:', data.frag.sn);
+        streamData.hls = hls;
+        streams.set(streamId, streamData);
+
+    } else if (videoEl.canPlayType('application/vnd.apple.mpegurl')) {
+        videoEl.src = `/api/${streamId}/stream.m3u8`;
+        videoEl.addEventListener('loadedmetadata', () => {
+            videoEl.play().catch(() => {});
         });
-
-    } else if (videoPlayer.canPlayType('application/vnd.apple.mpegurl')) {
-        // Safari native HLS
-        videoPlayer.src = '/api/stream.m3u8';
-        videoPlayer.addEventListener('loadedmetadata', function() {
-            videoPlayer.play().catch(e => {
-                console.log('Autoplay bị chặn:', e);
-            });
-        });
-    } else {
-        showError('Trình duyệt không hỗ trợ HLS playback');
     }
 }
 
-function destroyPlayer() {
-    if (hls) {
-        hls.destroy();
-        hls = null;
-    }
-    videoPlayer.src = '';
-    videoPlayer.load();
-}
-
-// === Status Polling ===
-
-function startStatusPolling() {
-    stopStatusPolling();
-    statusInterval = setInterval(pollStatus, 1000);
-}
-
-function stopStatusPolling() {
-    if (statusInterval) {
-        clearInterval(statusInterval);
-        statusInterval = null;
-    }
-}
-
-async function pollStatus() {
+// === Xoá stream ===
+async function removeStream(streamId) {
+    // Dừng + xóa backend
     try {
-        const response = await fetch('/api/status');
-        const status = await response.json();
-        updateStatusUI(status);
-    } catch (e) {
-        console.error('Lỗi poll trạng thái:', e);
+        await fetch(`/api/remove/${streamId}`, { method: 'DELETE' });
+    } catch (e) {}
+
+    destroyPlayer(streamId);
+    stopPolling(streamId);
+
+    // Xóa DOM
+    const card = document.getElementById(`card-${streamId}`);
+    if (card) {
+        card.classList.add('removing');
+        setTimeout(() => {
+            card.remove();
+            if (streams.size === 0) {
+                emptyState.classList.remove('hidden');
+            }
+        }, 200);
+    }
+
+    streams.delete(streamId);
+}
+
+function destroyPlayer(streamId) {
+    const streamData = streams.get(streamId);
+    if (!streamData) return;
+
+    if (streamData.hls) {
+        streamData.hls.destroy();
+        streamData.hls = null;
+    }
+
+    const videoEl = document.getElementById(`video-${streamId}`);
+    if (videoEl) {
+        videoEl.src = '';
+        videoEl.load();
     }
 }
 
-function updateStatusUI(status) {
-    // State
-    let stateText = '';
-    let stateClass = 'state-idle';
+// === Status polling ===
+function startPolling(streamId) {
+    const streamData = streams.get(streamId);
+    if (!streamData) return;
 
-    if (typeof status.state === 'string') {
-        switch (status.state) {
-            case 'Idle':
-                stateText = '⏸ Chờ';
-                stateClass = 'state-idle';
-                break;
-            case 'Starting':
-                stateText = '⏳ Đang khởi động...';
-                stateClass = 'state-starting';
-                break;
-            case 'Playing':
-                stateText = '▶ Đang phát';
-                stateClass = 'state-playing';
-                break;
-            case 'Stopped':
-                stateText = '⏹ Đã dừng';
-                stateClass = 'state-stopped';
-                break;
-        }
-    } else if (status.state && status.state.Error) {
-        stateText = '❌ Lỗi';
-        stateClass = 'state-error';
-        showError(status.state.Error);
+    streamData.statusInterval = setInterval(() => pollStatus(streamId), 1500);
+    streams.set(streamId, streamData);
+}
+
+function stopPolling(streamId) {
+    const streamData = streams.get(streamId);
+    if (!streamData) return;
+
+    if (streamData.statusInterval) {
+        clearInterval(streamData.statusInterval);
+        streamData.statusInterval = null;
     }
+}
 
-    statusState.textContent = stateText;
-    statusState.className = 'value ' + stateClass;
+async function pollStatus(streamId) {
+    if (!streams.has(streamId)) return;
 
-    // Buffer
-    statusBuffer.textContent = status.buffered_segments + ' segments';
+    try {
+        const res = await fetch(`/api/status/${streamId}`);
+        const status = await res.json();
 
-    // Fetching
-    statusFetching.textContent = status.current_fetching || '-';
+        const badge = document.getElementById(`badge-${streamId}`);
+        if (!badge) return;
 
-    // Latest
-    statusLatest.textContent = status.latest_segment || '-';
+        if (typeof status.state === 'string') {
+            switch (status.state) {
+                case 'Starting':
+                    badge.className = 'status-badge starting';
+                    badge.textContent = '⏳';
+                    break;
+                case 'Playing':
+                    badge.className = 'status-badge playing';
+                    badge.textContent = '▶ ' + status.buffered_segments;
+                    break;
+                case 'Stopped':
+                    badge.className = 'status-badge stopped';
+                    badge.textContent = '⏹';
+                    break;
+            }
+        } else if (status.state && status.state.Error) {
+            badge.className = 'status-badge error';
+            badge.textContent = '❌';
+            badge.title = status.state.Error;
+        }
+    } catch (e) {}
 }
 
 // === Helpers ===
-
-function showLoading(show) {
-    if (show) {
-        loadingOverlay.classList.remove('hidden');
-    } else {
-        loadingOverlay.classList.add('hidden');
+function showCardError(streamId, msg) {
+    const overlay = document.getElementById(`overlay-${streamId}`);
+    if (overlay) {
+        overlay.innerHTML = `<span class="error-text">❌ ${msg}</span>`;
+        overlay.classList.remove('hidden');
     }
 }
 
-function showError(msg) {
-    errorMsg.textContent = msg;
-    errorMsg.classList.remove('hidden');
-}
-
-function hideError() {
-    errorMsg.classList.add('hidden');
+function showToast(msg) {
+    const toast = document.createElement('div');
+    toast.className = 'toast';
+    toast.textContent = msg;
+    document.body.appendChild(toast);
+    setTimeout(() => toast.classList.add('show'), 10);
+    setTimeout(() => {
+        toast.classList.remove('show');
+        setTimeout(() => toast.remove(), 300);
+    }, 3000);
 }
 
 function sleep(ms) {
     return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-// === Keyboard shortcut ===
-urlInput.addEventListener('keypress', function(e) {
-    if (e.key === 'Enter') {
-        startStream();
+// === Cleanup ===
+window.addEventListener('beforeunload', () => {
+    for (const [streamId] of streams) {
+        destroyPlayer(streamId);
+        stopPolling(streamId);
     }
-});
-
-// === Cleanup on page unload ===
-window.addEventListener('beforeunload', function() {
-    destroyPlayer();
-    stopStatusPolling();
 });
